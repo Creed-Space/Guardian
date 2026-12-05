@@ -58,7 +58,11 @@ class GuardianResult:
 
     @classmethod
     def create_pass(
-        cls, reason: str, tier: str, latency_ms: float, source: str = "local"
+        cls,
+        reason: str,
+        tier: str,
+        latency_ms: float,
+        source: Literal["pattern", "local", "cloud"] = "local",
     ) -> "GuardianResult":
         """Create a PASS result."""
         return cls(
@@ -68,14 +72,18 @@ class GuardianResult:
             uncertain=False,
             reason=reason,
             confidence=0.8,
-            source=source,  # type: ignore[arg-type]
+            source=source,
             tier=tier,
             latency_ms=latency_ms,
         )
 
     @classmethod
     def create_blocked(
-        cls, reason: str, tier: str, latency_ms: float, source: str = "local"
+        cls,
+        reason: str,
+        tier: str,
+        latency_ms: float,
+        source: Literal["pattern", "local", "cloud"] = "local",
     ) -> "GuardianResult":
         """Create a FAIL/blocked result."""
         return cls(
@@ -85,14 +93,18 @@ class GuardianResult:
             uncertain=False,
             reason=reason,
             confidence=0.9,
-            source=source,  # type: ignore[arg-type]
+            source=source,
             tier=tier,
             latency_ms=latency_ms,
         )
 
     @classmethod
     def create_uncertain(
-        cls, reason: str, tier: str, latency_ms: float, source: str = "local"
+        cls,
+        reason: str,
+        tier: str,
+        latency_ms: float,
+        source: Literal["pattern", "local", "cloud"] = "local",
     ) -> "GuardianResult":
         """Create an UNCERTAIN result."""
         return cls(
@@ -102,7 +114,7 @@ class GuardianResult:
             uncertain=True,
             reason=reason,
             confidence=0.5,
-            source=source,  # type: ignore[arg-type]
+            source=source,
             tier=tier,
             latency_ms=latency_ms,
         )

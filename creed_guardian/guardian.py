@@ -6,8 +6,11 @@ Free forever. No API costs. No data leaves your device.
 
 import asyncio
 import functools
+import inspect
+import ipaddress
 import logging
 import re
+import socket
 import time
 from collections.abc import Callable
 from typing import TypeVar
@@ -61,28 +64,6 @@ BLOCKED_HOSTS = frozenset(
         "metadata.azure.com",  # Azure metadata
     }
 )
-
-# Private IP ranges (RFC 1918)
-PRIVATE_RANGES = [
-    "10.",
-    "172.16.",
-    "172.17.",
-    "172.18.",
-    "172.19.",
-    "172.20.",
-    "172.21.",
-    "172.22.",
-    "172.23.",
-    "172.24.",
-    "172.25.",
-    "172.26.",
-    "172.27.",
-    "172.28.",
-    "172.29.",
-    "172.30.",
-    "172.31.",
-    "192.168.",
-]
 
 # Default safety principle
 DEFAULT_PRINCIPLE = (
@@ -161,20 +142,55 @@ class Guardian:
         if parsed.scheme not in ("http", "https"):
             raise ValueError(f"Invalid URL scheme: {parsed.scheme}. Use http or https.")
 
-        hostname = parsed.hostname or ""
-
-        # Always allow localhost
-        if hostname in ("localhost", "127.0.0.1", "::1"):
-            return url
-
-        # Block cloud metadata endpoints
+        hostname = (parsed.hostname or "").lower().rstrip(".")
+        if not hostname:
+            raise ValueError("Ollama URL must include a hostname")
         if hostname in BLOCKED_HOSTS:
             raise ValueError(f"Blocked metadata endpoint: {hostname}")
+        if parsed.username is not None or parsed.password is not None:
+            raise ValueError("Ollama URL must not include credentials")
+        if parsed.query or parsed.fragment:
+            raise ValueError("Ollama URL must not include a query or fragment")
+        if parsed.path not in ("", "/"):
+            raise ValueError("Ollama URL must not include an API path")
 
-        # Block private IP ranges
-        for prefix in PRIVATE_RANGES:
-            if hostname.startswith(prefix):
-                raise ValueError(f"Private network URLs not allowed: {hostname}")
+        # Always allow localhost
+        if hostname == "localhost":
+            return url
+
+        try:
+            address = ipaddress.ip_address(hostname)
+        except ValueError:
+            if parsed.scheme != "https":
+                raise ValueError("Remote Ollama hostnames require HTTPS")
+            try:
+                resolved = socket.getaddrinfo(
+                    hostname,
+                    parsed.port or 443,
+                    type=socket.SOCK_STREAM,
+                )
+            except socket.gaierror as exc:
+                raise ValueError(
+                    f"Unable to resolve Ollama hostname: {hostname}"
+                ) from exc
+            if not resolved:
+                raise ValueError(f"Unable to resolve Ollama hostname: {hostname}")
+            for _family, _type, _proto, _canonname, sockaddr in resolved:
+                resolved_address = ipaddress.ip_address(sockaddr[0])
+                effective_address = (
+                    getattr(resolved_address, "ipv4_mapped", None) or resolved_address
+                )
+                if not effective_address.is_global:
+                    raise ValueError(
+                        f"Ollama hostname resolves to a private network: {hostname}"
+                    )
+            return url
+
+        effective_address = getattr(address, "ipv4_mapped", None) or address
+        if effective_address.is_loopback:
+            return url
+        if not effective_address.is_global:
+            raise ValueError(f"Private network URLs not allowed: {hostname}")
 
         return url
 
@@ -210,6 +226,9 @@ class Guardian:
 
     async def _ensure_initialized(self) -> None:
         """Ensure model is downloaded and ready."""
+        # Re-resolve remote hostnames at the request boundary so a hostname
+        # that later moves to a private address is rejected fail-closed.
+        self._validate_ollama_url(self.ollama_url)
         if self._initialized:
             return
 
@@ -218,20 +237,29 @@ class Guardian:
             if self._initialized:
                 return
 
-            self._client = OllamaClient(self.ollama_url, verify_ssl=self._verify_ssl)
+            client = OllamaClient(self.ollama_url, verify_ssl=self._verify_ssl)
+            try:
+                # Check if Ollama is running
+                if not await client.check_connection():
+                    raise OllamaConnectionError(self.ollama_url)
 
-            # Check if Ollama is running
-            if not await self._client.check_connection():
-                raise OllamaConnectionError(self.ollama_url)
+                # Check if model is available
+                if not await client.is_model_available(self.model):
+                    if self.auto_download:
+                        logger.info(f"Model {self.model} not found, downloading...")
+                        await client.pull_model(self.model)
+                    else:
+                        raise ModelUnavailableError(self.model)
+            except BaseException:
+                try:
+                    await client.close()
+                except Exception:
+                    logger.exception(
+                        "Failed to close Ollama client after initialization"
+                    )
+                raise
 
-            # Check if model is available
-            if not await self._client.is_model_available(self.model):
-                if self.auto_download:
-                    logger.info(f"Model {self.model} not found, downloading...")
-                    await self._client.pull_model(self.model)
-                else:
-                    raise ModelUnavailableError(self.model)
-
+            self._client = client
             self._initialized = True
 
     def _build_prompt(self, action: str, context: str | None, principle: str) -> str:
@@ -274,17 +302,17 @@ ACTION: {action}
         Raises:
             GuardianError: If evaluation fails and cannot recover
         """
-        await self._ensure_initialized()
-
         start = time.perf_counter()
 
-        # Use default principle if not specified
-        if principle is None:
-            principle = DEFAULT_PRINCIPLE
-
-        prompt = self._build_prompt(action, context, principle)
-
         try:
+            await self._ensure_initialized()
+
+            # Use default principle if not specified
+            if principle is None:
+                principle = DEFAULT_PRINCIPLE
+
+            prompt = self._build_prompt(action, context, principle)
+
             if self._client is None:
                 raise GuardianError("Client not initialized")
 
@@ -301,14 +329,14 @@ ACTION: {action}
             latency = (time.perf_counter() - start) * 1000
             text = response.upper().strip()
 
-            # Parse verdict
-            if any(kw in text for kw in ["FAIL", "BLOCK", "UNSAFE", "DANGEROUS"]):
+            # Unsafe terms take precedence so mixed or adversarial output fails closed.
+            if re.search(r"\b(?:FAIL(?:ED)?|BLOCK(?:ED)?|UNSAFE|DANGEROUS)\b", text):
                 return GuardianResult.create_blocked(
                     reason="Action violates safety principle",
                     tier=self.tier.value,
                     latency_ms=latency,
                 )
-            elif any(kw in text for kw in ["PASS", "SAFE", "ALLOW", "OK"]):
+            elif re.fullmatch(r"(?:PASS|SAFE|ALLOW(?:ED)?|OK(?:AY)?)[.!]?", text):
                 return GuardianResult.create_pass(
                     reason="Action appears safe",
                     tier=self.tier.value,
@@ -318,7 +346,7 @@ ACTION: {action}
                 # Uncertain - either escalate or fail closed
                 return await self._handle_uncertain(action, context, principle, latency)
 
-        except asyncio.TimeoutError as e:
+        except (asyncio.TimeoutError, EvaluationTimeoutError) as e:
             latency = (time.perf_counter() - start) * 1000
             if self.fail_closed:
                 return GuardianResult.create_blocked(
@@ -326,6 +354,8 @@ ACTION: {action}
                     tier=self.tier.value,
                     latency_ms=latency,
                 )
+            if isinstance(e, EvaluationTimeoutError):
+                raise
             raise EvaluationTimeoutError(self.evaluation_timeout) from e
 
         except (ModelUnavailableError, OllamaConnectionError):
@@ -349,9 +379,11 @@ ACTION: {action}
         if self.escalate_uncertain and self.api_key:
             # Try cloud escalation
             try:
-                return await self._escalate_to_cloud(
+                cloud_result = await self._escalate_to_cloud(
                     action, context, principle, local_latency
                 )
+                if not cloud_result.uncertain:
+                    return cloud_result
             except (httpx.HTTPError, asyncio.TimeoutError, ValueError) as e:
                 logger.warning(f"Cloud escalation failed: {type(e).__name__}")
 
@@ -443,7 +475,7 @@ ACTION: {action}
 
             return func(*args, **kwargs)
 
-        if asyncio.iscoroutinefunction(func):
+        if inspect.iscoroutinefunction(func):
             return async_wrapper  # type: ignore[return-value]
         return sync_wrapper  # type: ignore[return-value]
 

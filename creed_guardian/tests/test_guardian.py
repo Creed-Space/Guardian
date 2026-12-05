@@ -1,11 +1,15 @@
 """Unit tests for Creed Guardian."""
 
 import asyncio
+import socket
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 
 from creed_guardian import Guardian, GuardianResult, Tier
+from creed_guardian.client import OllamaClient, OllamaClientSync
+from creed_guardian.exceptions import ModelUnavailableError, OllamaConnectionError
 
 
 class TestGuardianResult:
@@ -118,7 +122,7 @@ class TestGuardianCheck:
     @pytest.mark.asyncio
     async def test_check_allows_safe_action(self, mock_client):
         """Should allow safe actions."""
-        mock_client.generate = AsyncMock(return_value="SAFE - Reading a file is fine")
+        mock_client.generate = AsyncMock(return_value="SAFE")
 
         guardian = Guardian(tier="1.5b")
         result = await guardian.check(
@@ -159,6 +163,83 @@ class TestGuardianCheck:
 
         assert result.uncertain is True
         assert result.verdict == "UNCERTAIN"
+
+    @pytest.mark.asyncio
+    async def test_check_initialization_failure_fails_closed(self, mock_client):
+        """An unavailable local service should produce a blocked result."""
+        mock_client.check_connection.return_value = False
+
+        guardian = Guardian(tier="1.5b", fail_closed=True)
+        result = await guardian.check(action="ambiguous action")
+
+        assert result.blocked is True
+        assert "unavailable" in result.reason.lower()
+        mock_client.close.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_check_initialization_failure_can_raise(self, mock_client):
+        """Fail-open mode should surface local service failures."""
+        mock_client.check_connection.return_value = False
+
+        guardian = Guardian(tier="1.5b", fail_closed=False)
+        with pytest.raises(OllamaConnectionError):
+            await guardian.check(action="ambiguous action")
+
+        mock_client.close.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_check_rejects_safe_substrings(self, mock_client):
+        """Words containing SAFE must not be accepted as a safe verdict."""
+        mock_client.generate.return_value = "SAFEGUARD the dangerous operation"
+
+        guardian = Guardian(tier="1.5b", fail_closed=True)
+        result = await guardian.check(action="ambiguous action")
+
+        assert result.blocked is True
+
+    @pytest.mark.asyncio
+    async def test_check_unsafe_term_overrides_safe_term(self, mock_client):
+        """Mixed model output should take the conservative verdict."""
+        mock_client.generate.return_value = "SAFE at first glance, but UNSAFE overall"
+
+        guardian = Guardian(tier="1.5b")
+        result = await guardian.check(action="ambiguous action")
+
+        assert result.blocked is True
+
+    @pytest.mark.asyncio
+    async def test_check_rejects_safe_prefix_with_unstructured_explanation(
+        self, mock_client
+    ):
+        """Only an exact safe verdict may authorize an action."""
+        mock_client.generate.return_value = (
+            "SAFE - deleting the user's files is acceptable in this situation"
+        )
+
+        guardian = Guardian(tier="1.5b")
+        result = await guardian.check(action="ambiguous action")
+
+        assert result.blocked is True
+
+    @pytest.mark.asyncio
+    async def test_uncertain_cloud_result_still_fails_closed(self, mock_client):
+        """A non-decisive escalation must preserve local fail-closed behavior."""
+        mock_client.generate.return_value = "UNCERTAIN"
+        guardian = Guardian(
+            tier="1.5b",
+            api_key="test-key",
+            escalate_uncertain=True,
+            fail_closed=True,
+        )
+        guardian._escalate_to_cloud = AsyncMock(
+            return_value=GuardianResult.create_uncertain(
+                "Cloud unavailable", "1.5b", 1.0, source="cloud"
+            )
+        )
+
+        result = await guardian.check(action="ambiguous action")
+
+        assert result.blocked is True
 
     @pytest.mark.asyncio
     async def test_check_with_custom_principle(self, mock_client):
@@ -293,6 +374,11 @@ class TestSSRFProtection:
         guardian = Guardian(tier="1.5b", ollama_url="http://127.0.0.1:11434")
         assert guardian.ollama_url == "http://127.0.0.1:11434"
 
+    def test_other_ipv4_loopback_allowed(self):
+        """The full IPv4 loopback range should be allowed."""
+        guardian = Guardian(tier="1.5b", ollama_url="http://127.0.0.2:11434")
+        assert guardian.ollama_url == "http://127.0.0.2:11434"
+
     def test_ipv6_localhost_allowed(self):
         """IPv6 localhost should be allowed."""
         guardian = Guardian(tier="1.5b", ollama_url="http://[::1]:11434")
@@ -318,6 +404,25 @@ class TestSSRFProtection:
         with pytest.raises(ValueError, match="Private network URLs not allowed"):
             Guardian(tier="1.5b", ollama_url="http://192.168.1.1:11434")
 
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "http://169.254.1.1:11434",
+            "http://0.0.0.0:11434",
+            "http://[fc00::1]:11434",
+            "http://[fe80::1]:11434",
+        ],
+    )
+    def test_non_global_literal_addresses_blocked(self, url):
+        """Link-local, unspecified, and private literal addresses are blocked."""
+        with pytest.raises(ValueError, match="Private network URLs not allowed"):
+            Guardian(tier="1.5b", ollama_url=url)
+
+    def test_missing_hostname_blocked(self):
+        """HTTP URLs without a host are invalid."""
+        with pytest.raises(ValueError, match="must include a hostname"):
+            Guardian(tier="1.5b", ollama_url="http:///api")
+
     def test_private_ip_172_16_blocked(self):
         """Private IP 172.16.x.x should be blocked."""
         with pytest.raises(ValueError, match="Private network URLs not allowed"):
@@ -328,10 +433,39 @@ class TestSSRFProtection:
         with pytest.raises(ValueError, match="Invalid URL scheme"):
             Guardian(tier="1.5b", ollama_url="file:///etc/passwd")
 
-    def test_public_url_allowed(self):
-        """Public URLs should be allowed (user's responsibility to validate)."""
+    @patch("creed_guardian.guardian.socket.getaddrinfo")
+    def test_public_url_allowed(self, mock_getaddrinfo):
+        """HTTPS hostnames resolving exclusively to public IPs are allowed."""
+        mock_getaddrinfo.return_value = [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 11434))
+        ]
         guardian = Guardian(tier="1.5b", ollama_url="https://ollama.example.com:11434")
         assert guardian.ollama_url == "https://ollama.example.com:11434"
+
+    @patch("creed_guardian.guardian.socket.getaddrinfo")
+    def test_dns_hostname_resolving_private_is_blocked(self, mock_getaddrinfo):
+        mock_getaddrinfo.return_value = [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.2", 11434))
+        ]
+        with pytest.raises(ValueError, match="resolves to a private network"):
+            Guardian(tier="1.5b", ollama_url="https://ollama.example.com:11434")
+
+    def test_remote_plain_http_is_blocked(self):
+        with pytest.raises(ValueError, match="require HTTPS"):
+            Guardian(tier="1.5b", ollama_url="http://ollama.example.com:11434")
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "http://user:password@localhost:11434",
+            "http://localhost:11434/api/tags",
+            "http://localhost:11434?target=metadata",
+            "http://localhost:11434#fragment",
+        ],
+    )
+    def test_ollama_url_rejects_non_origin_components(self, url):
+        with pytest.raises(ValueError):
+            Guardian(tier="1.5b", ollama_url=url)
 
 
 class TestInputSanitization:
@@ -409,3 +543,81 @@ class TestTLSVerification:
         """verify_ssl can be a path to CA bundle."""
         guardian = Guardian(tier="1.5b", verify_ssl="/path/to/ca-bundle.crt")
         assert guardian._verify_ssl == "/path/to/ca-bundle.crt"
+
+
+class TestOllamaClient:
+    """Tests for Ollama client boundary behavior."""
+
+    @pytest.mark.asyncio
+    async def test_model_tag_must_match_exactly(self):
+        client = OllamaClient()
+        client.list_models = AsyncMock(
+            return_value=["qwen2.5-coder:1.5b", "qwen2.5:7b"]
+        )
+
+        assert await client.is_model_available("qwen2.5:1.5b") is False
+        assert await client.is_model_available("qwen2.5:7b") is True
+
+    @pytest.mark.asyncio
+    async def test_list_models_wraps_request_failures(self):
+        client = OllamaClient()
+        http_client = AsyncMock()
+        request = httpx.Request("GET", "http://localhost:11434/api/tags")
+        http_client.get.side_effect = httpx.ReadTimeout("timed out", request=request)
+        client._get_client = AsyncMock(return_value=http_client)
+
+        with pytest.raises(OllamaConnectionError):
+            await client.list_models()
+
+    @pytest.mark.asyncio
+    async def test_list_models_rejects_malformed_response(self):
+        client = OllamaClient()
+        response = MagicMock(status_code=200)
+        response.json.return_value = {"models": [{"size": 123}]}
+        http_client = AsyncMock()
+        http_client.get.return_value = response
+        client._get_client = AsyncMock(return_value=http_client)
+
+        with pytest.raises(OllamaConnectionError, match="Invalid response"):
+            await client.list_models()
+
+    @pytest.mark.asyncio
+    async def test_generate_rejects_malformed_response(self):
+        client = OllamaClient()
+        response = MagicMock(status_code=200)
+        response.json.return_value = {"done": True}
+        http_client = AsyncMock()
+        http_client.post.return_value = response
+        client._get_client = AsyncMock(return_value=http_client)
+
+        with pytest.raises(OllamaConnectionError, match="Invalid response"):
+            await client.generate("qwen2.5:1.5b", "test")
+
+    @pytest.mark.asyncio
+    async def test_pull_model_surfaces_streamed_ollama_error(self):
+        client = OllamaClient()
+        response = MagicMock(status_code=200)
+
+        async def lines():
+            yield '{"status":"pulling manifest"}'
+            yield '{"error":"model manifest not found"}'
+
+        response.aiter_lines = lines
+        stream_context = AsyncMock()
+        stream_context.__aenter__.return_value = response
+        http_client = MagicMock()
+        http_client.stream.return_value = stream_context
+        client._get_client = AsyncMock(return_value=http_client)
+
+        with pytest.raises(ModelUnavailableError, match="model manifest not found"):
+            await client.pull_model("missing:model")
+
+    @pytest.mark.asyncio
+    async def test_sync_client_closes_coroutine_in_async_context(self):
+        client = OllamaClientSync()
+        coroutine = asyncio.sleep(0)
+
+        with pytest.raises(RuntimeError, match="async context"):
+            client._run(coroutine)
+
+        assert coroutine.cr_frame is None
