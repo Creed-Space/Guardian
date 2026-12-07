@@ -1,18 +1,130 @@
 """Ollama client wrapper for Creed Guardian."""
 
 import asyncio
+import ipaddress
 import json
 import logging
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 
 from creed_guardian.exceptions import (
+    EvaluationTimeoutError,
     ModelUnavailableError,
     OllamaConnectionError,
 )
 
 logger = logging.getLogger(__name__)
+
+MAX_RESPONSE_BYTES = 2 * 1024 * 1024  # 2 MiB safety ceiling for API JSON responses
+MAX_PULL_LINE_BYTES = 64 * 1024  # 64 KiB max NDJSON status line during pull
+
+BLOCKED_METADATA_HOSTS = frozenset(
+    {
+        "169.254.169.254",
+        "fd00:ec2::254",
+        "100.100.100.200",
+        "metadata.google.internal",
+        "metadata.azure.com",
+    }
+)
+
+NON_GLOBAL_NETWORKS = (
+    ipaddress.ip_network("100.64.0.0/10"),  # RFC 6598 Carrier-Grade NAT
+    ipaddress.ip_network("198.18.0.0/15"),  # RFC 2544 benchmarking
+    ipaddress.ip_network("64:ff9b::/96"),  # RFC 6052 NAT64 well-known prefix
+    ipaddress.ip_network("64:ff9b:1::/48"),  # RFC 8215 NAT64 local-use prefix
+    ipaddress.ip_network("2001::/32"),  # RFC 4380 Teredo
+    ipaddress.ip_network("2002::/16"),  # RFC 3056 6to4
+)
+
+
+def is_public_ip(
+    address: ipaddress.IPv4Address | ipaddress.IPv6Address,
+) -> bool:
+    """Return True only when an IPv4/IPv6 address is globally routable and safe."""
+    candidates: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = [address]
+    if isinstance(address, ipaddress.IPv6Address):
+        if address.ipv4_mapped is not None:
+            candidates.append(address.ipv4_mapped)
+        if address.sixtofour is not None:
+            candidates.append(address.sixtofour)
+        if address.teredo is not None:
+            candidates.extend(address.teredo)
+
+    for candidate in candidates:
+        if (
+            not candidate.is_global
+            or candidate.is_loopback
+            or candidate.is_private
+            or candidate.is_link_local
+            or candidate.is_multicast
+            or candidate.is_reserved
+            or candidate.is_unspecified
+            or any(candidate in net for net in NON_GLOBAL_NETWORKS)
+        ):
+            return False
+    return True
+
+
+def validate_base_url_origin(url: str) -> tuple[str, str, int | None]:
+    """Validate structural origin and literal-IP safety for an Ollama base URL.
+
+    Returns:
+        Tuple of (scheme, normalized_hostname, port).
+    """
+    if not isinstance(url, str) or not url:
+        raise ValueError("Ollama URL must be a non-empty string")
+    if any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in url):
+        raise ValueError("Ollama URL must not contain whitespace or control characters")
+
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError(f"Invalid URL scheme: {parsed.scheme}. Use http or https.")
+
+    hostname = (parsed.hostname or "").lower().rstrip(".")
+    if not hostname:
+        raise ValueError("Ollama URL must include a hostname")
+    if hostname in BLOCKED_METADATA_HOSTS:
+        raise ValueError(f"Blocked metadata endpoint: {hostname}")
+
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("Ollama URL contains an invalid port") from exc
+    if port == 0:
+        raise ValueError("Ollama URL contains an invalid port: 0")
+
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("Ollama URL must not include credentials")
+    if parsed.query or parsed.fragment:
+        raise ValueError("Ollama URL must not include a query or fragment")
+    if parsed.path not in ("", "/"):
+        raise ValueError("Ollama URL must not include an API path")
+
+    if "%" in hostname:
+        raise ValueError(f"Private network URLs not allowed: {hostname}")
+
+    if hostname == "localhost":
+        return parsed.scheme, hostname, port
+
+    try:
+        address = ipaddress.ip_address(hostname)
+    except ValueError:
+        if parsed.scheme != "https":
+            raise ValueError("Remote Ollama hostnames require HTTPS")
+        return parsed.scheme, hostname, port
+
+    effective_address = getattr(address, "ipv4_mapped", None) or address
+    if effective_address.is_loopback:
+        return parsed.scheme, hostname, port
+    if not is_public_ip(address):
+        raise ValueError(f"Private network URLs not allowed: {hostname}")
+    if parsed.scheme != "https":
+        raise ValueError("Remote Ollama endpoints require HTTPS")
+
+    return parsed.scheme, hostname, port
 
 
 class OllamaClient:
@@ -32,26 +144,82 @@ class OllamaClient:
             base_url: Ollama server URL (default: http://localhost:11434)
             verify_ssl: True (default), False, or path to CA bundle
         """
+        validate_base_url_origin(base_url)
         self.base_url = base_url.rstrip("/")
         self._verify_ssl = verify_ssl
         self._http_client: httpx.AsyncClient | None = None
+        self._client_loop: asyncio.AbstractEventLoop | None = None
+
+    @staticmethod
+    async def _validate_response(response: httpx.Response) -> None:
+        """Guard against decompression bombs and oversized responses before decoding."""
+        raw_encoding = response.headers.get("content-encoding", "").strip().lower()
+        if raw_encoding and raw_encoding != "identity":
+            await response.aclose()
+            raise httpx.DecodingError(
+                f"Unexpected Content-Encoding from Ollama endpoint: {raw_encoding}",
+                request=response.request,
+            )
+
+        is_pull = response.request.url.path.endswith("/api/pull")
+        content_length_header = response.headers.get("content-length")
+        if not is_pull and content_length_header is not None:
+            try:
+                content_length = int(content_length_header)
+            except ValueError as exc:
+                await response.aclose()
+                raise httpx.DecodingError(
+                    "Invalid Content-Length header from Ollama endpoint",
+                    request=response.request,
+                ) from exc
+            if content_length < 0 or content_length > MAX_RESPONSE_BYTES:
+                await response.aclose()
+                raise httpx.DecodingError(
+                    "Ollama response exceeds maximum allowed size",
+                    request=response.request,
+                )
 
     async def _get_client(self) -> httpx.AsyncClient:
-        """Get or create HTTP client."""
+        """Get or create HTTP client bound to the active event loop."""
+        current_loop = asyncio.get_running_loop()
+        if (
+            self._http_client is not None
+            and not self._http_client.is_closed
+            and self._client_loop is not current_loop
+        ):
+            stale_client = self._http_client
+            self._http_client = None
+            self._client_loop = None
+            try:
+                await stale_client.aclose()
+            except RuntimeError:
+                pass
+
         if self._http_client is None or self._http_client.is_closed:
             self._http_client = httpx.AsyncClient(
                 timeout=30.0,
                 verify=self._verify_ssl,
+                trust_env=False,
+                follow_redirects=False,
+                headers={"Accept-Encoding": "identity"},
+                event_hooks={"response": [self._validate_response]},
             )
+            self._client_loop = current_loop
         return self._http_client
 
     async def close(self) -> None:
         """Close the HTTP client."""
         if self._http_client and not self._http_client.is_closed:
+            client = self._http_client
+            self._http_client = None
+            self._client_loop = None
             try:
-                await self._http_client.aclose()
-            finally:
-                self._http_client = None
+                await client.aclose()
+            except RuntimeError:
+                pass
+        else:
+            self._http_client = None
+            self._client_loop = None
 
     async def check_connection(self) -> bool:
         """Check if Ollama server is reachable.
@@ -81,6 +249,13 @@ class OllamaClient:
             if resp.status_code != 200:
                 raise OllamaConnectionError(
                     self.base_url, f"Unexpected status: {resp.status_code}"
+                )
+            raw_content = getattr(resp, "content", b"")
+            if isinstance(raw_content, (bytes, bytearray)) and (
+                len(raw_content) > MAX_RESPONSE_BYTES
+            ):
+                raise OllamaConnectionError(
+                    self.base_url, "Response from model list endpoint exceeds size cap"
                 )
             try:
                 data = resp.json()
@@ -134,6 +309,7 @@ class OllamaClient:
         logger.info(f"Downloading model {model}...")
         try:
             client = await self._get_client()
+            saw_status = False
             async with client.stream(
                 "POST",
                 f"{self.base_url}/api/pull",
@@ -148,6 +324,10 @@ class OllamaClient:
                 async for line in resp.aiter_lines():
                     if not line:
                         continue
+                    if len(line) > MAX_PULL_LINE_BYTES:
+                        raise ModelUnavailableError(
+                            model, "Ollama returned an oversized pull status line"
+                        )
                     try:
                         data = json.loads(line)
                     except json.JSONDecodeError as exc:
@@ -158,11 +338,17 @@ class OllamaClient:
                         raise ModelUnavailableError(
                             model, "Ollama returned an invalid pull response"
                         )
+                    saw_status = True
                     stream_error = data.get("error")
                     if isinstance(stream_error, str) and stream_error.strip():
                         raise ModelUnavailableError(model, stream_error.strip())
                     if progress_callback:
                         progress_callback(data)
+
+            if not saw_status:
+                raise ModelUnavailableError(
+                    model, "Ollama returned an empty pull response"
+                )
 
             logger.info(f"Model {model} downloaded successfully")
             return True
@@ -179,6 +365,7 @@ class OllamaClient:
         prompt: str,
         max_tokens: int = 50,
         timeout: float = 30.0,
+        temperature: float = 0.0,
     ) -> str:
         """Generate text using a model.
 
@@ -187,6 +374,7 @@ class OllamaClient:
             prompt: Input prompt
             max_tokens: Maximum tokens to generate
             timeout: Timeout in seconds
+            temperature: Sampling temperature (default: 0.0 for deterministic checks)
 
         Returns:
             Generated text.
@@ -205,6 +393,7 @@ class OllamaClient:
                     "stream": False,
                     "options": {
                         "num_predict": max_tokens,
+                        "temperature": temperature,
                     },
                 },
                 timeout=timeout,
@@ -215,6 +404,14 @@ class OllamaClient:
             if resp.status_code != 200:
                 raise OllamaConnectionError(
                     self.base_url, f"Generation failed: HTTP {resp.status_code}"
+                )
+
+            raw_content = getattr(resp, "content", b"")
+            if isinstance(raw_content, (bytes, bytearray)) and (
+                len(raw_content) > MAX_RESPONSE_BYTES
+            ):
+                raise OllamaConnectionError(
+                    self.base_url, "Response from generation endpoint exceeds size cap"
                 )
 
             try:
@@ -229,8 +426,6 @@ class OllamaClient:
             return response
 
         except httpx.TimeoutException as e:
-            from creed_guardian.exceptions import EvaluationTimeoutError
-
             raise EvaluationTimeoutError(timeout) from e
         except httpx.RequestError as e:
             raise OllamaConnectionError(self.base_url) from e
@@ -256,7 +451,7 @@ class OllamaClientSync:
         self._async_client = OllamaClient(base_url, verify_ssl=verify_ssl)
 
     def _run(self, coro: Any) -> Any:
-        """Run coroutine synchronously."""
+        """Run coroutine synchronously and release loop-bound transports."""
         try:
             asyncio.get_running_loop()
             close = getattr(coro, "close", None)
@@ -267,7 +462,14 @@ class OllamaClientSync:
             )
         except RuntimeError as e:
             if "no running event loop" in str(e):
-                return asyncio.run(coro)
+
+                async def _runner() -> Any:
+                    try:
+                        return await coro
+                    finally:
+                        await self._async_client.close()
+
+                return asyncio.run(_runner())
             raise
 
     def check_connection(self) -> bool:
@@ -283,11 +485,24 @@ class OllamaClientSync:
         return self._run(self._async_client.pull_model(model, timeout))
 
     def generate(
-        self, model: str, prompt: str, max_tokens: int = 50, timeout: float = 30.0
+        self,
+        model: str,
+        prompt: str,
+        max_tokens: int = 50,
+        timeout: float = 30.0,
+        temperature: float = 0.0,
     ) -> str:
         return self._run(
-            self._async_client.generate(model, prompt, max_tokens, timeout)
+            self._async_client.generate(
+                model, prompt, max_tokens, timeout, temperature=temperature
+            )
         )
 
     def close(self) -> None:
         self._run(self._async_client.close())
+
+    def __enter__(self) -> "OllamaClientSync":
+        return self
+
+    def __exit__(self, *args: Any) -> None:
+        self.close()

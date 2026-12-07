@@ -35,13 +35,13 @@ ollama serve
 
 ```bash
 # Run all tests
-pytest tests/ -v
+pytest creed_guardian/tests/ -v
 
 # Run with coverage
-pytest tests/ -v --cov=creed_guardian
+pytest creed_guardian/tests/ -v --cov=creed_guardian
 
 # Run specific test file
-pytest tests/test_guardian.py -v
+pytest creed_guardian/tests/test_guardian.py -v
 ```
 
 ## Code Style
@@ -53,18 +53,18 @@ We use:
 
 ```bash
 # Format code
-black creed_guardian tests
+black creed_guardian
 
 # Lint
-ruff check creed_guardian tests
+ruff check creed_guardian
 
 # Type check
-mypy creed_guardian
+mypy creed_guardian --ignore-missing-imports
 ```
 
 ## Pull Request Process
 
-1. Ensure tests pass: `pytest tests/ -v`
+1. Ensure tests pass: `pytest creed_guardian/tests/ -v`
 2. Update documentation if needed
 3. Add a clear PR description
 4. Link any related issues
@@ -81,7 +81,7 @@ Be respectful and constructive. We're building AI safety infrastructure together
 
 ## License
 
-By contributing, you agree that your contributions will be licensed under the MIT License.
+By contributing, you agree that your contributions will be licensed under the Apache License 2.0.
 
 ---
 

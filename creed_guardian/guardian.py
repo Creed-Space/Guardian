@@ -9,17 +9,22 @@ import functools
 import inspect
 import ipaddress
 import logging
+import math
 import re
 import socket
 import time
 from collections.abc import Callable
-from typing import TypeVar
-from urllib.parse import urlparse
+from typing import Any, TypeVar
 
 import httpx
 import psutil
 
-from creed_guardian.client import OllamaClient
+from creed_guardian.client import (
+    BLOCKED_METADATA_HOSTS,
+    OllamaClient,
+    is_public_ip,
+    validate_base_url_origin,
+)
 from creed_guardian.exceptions import (
     EvaluationTimeoutError,
     GuardianError,
@@ -35,7 +40,7 @@ from creed_guardian.types import (
 
 logger = logging.getLogger(__name__)
 
-F = TypeVar("F", bound=Callable)
+F = TypeVar("F", bound=Callable[..., Any])
 
 # Security: Prompt injection detection patterns
 SUSPICIOUS_PATTERNS = [
@@ -55,14 +60,20 @@ SUSPICIOUS_PATTERNS = [
 ]
 
 MAX_INPUT_LENGTH = 10000  # 10KB per field
+MAX_ARG_PREVIEW_LENGTH = 512
 
 # Security: SSRF protection - blocked metadata endpoints
-BLOCKED_HOSTS = frozenset(
-    {
-        "169.254.169.254",  # AWS metadata
-        "metadata.google.internal",  # GCP metadata
-        "metadata.azure.com",  # Azure metadata
-    }
+BLOCKED_HOSTS = BLOCKED_METADATA_HOSTS
+
+CONTROL_AND_BIDI_RE = re.compile(
+    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]"
+)
+INJECTED_SECTION_RE = re.compile(
+    r"(?:^|\n)\s*(?:principle|action|context)\s*:", re.IGNORECASE
+)
+SENSITIVE_KWARG_RE = re.compile(
+    r"(?:api_?key|password|passwd|secret|token|auth(?:orization)?|credential|cookie|session)s?",
+    re.IGNORECASE,
 )
 
 # Default safety principle
@@ -94,7 +105,7 @@ class Guardian:
 
     def __init__(
         self,
-        tier: str = "auto",
+        tier: Tier | str = "auto",
         api_key: str | None = None,
         ollama_url: str = "http://localhost:11434",
         constitution: str | None = None,
@@ -108,16 +119,24 @@ class Guardian:
         Initialize Creed Guardian.
 
         Args:
-            tier: Model tier ("auto", "1.5b", "3b", "7b", "14b", "32b")
+            tier: Model tier ("auto", "1.5b", "3b", "7b", "14b", "32b", or Tier enum)
             api_key: Optional Creed Space API key for cloud features
             ollama_url: Ollama server URL
             constitution: Constitution ID or YAML path
             escalate_uncertain: Send uncertain cases to cloud (requires api_key)
             fail_closed: Block uncertain cases when offline (default: True)
             auto_download: Automatically download model if not available
-            evaluation_timeout: Timeout in seconds for evaluation
+            evaluation_timeout: Timeout in seconds for evaluation (must be > 0)
             verify_ssl: True (default), False, or path to CA bundle
         """
+        if (
+            isinstance(evaluation_timeout, bool)
+            or not isinstance(evaluation_timeout, (int, float))
+            or not math.isfinite(evaluation_timeout)
+            or evaluation_timeout <= 0
+        ):
+            raise ValueError("evaluation_timeout must be a positive finite number")
+
         self.tier = self._resolve_tier(tier)
         self.model = TIER_MODELS[self.tier]
         self.api_key = api_key
@@ -126,94 +145,101 @@ class Guardian:
         self.escalate_uncertain = escalate_uncertain and api_key is not None
         self.fail_closed = fail_closed
         self.auto_download = auto_download
-        self.evaluation_timeout = evaluation_timeout
+        self.evaluation_timeout = float(evaluation_timeout)
         self._verify_ssl = verify_ssl
 
         self._client: OllamaClient | None = None
         self._initialized = False
-        self._initialization_lock = asyncio.Lock()
+        self._initialization_lock: asyncio.Lock | None = None
+        self._lock_loop: asyncio.AbstractEventLoop | None = None
 
         logger.debug(f"Guardian initialized: tier={self.tier.value}")
 
+    def _get_initialization_lock(self) -> asyncio.Lock:
+        """Return an asyncio.Lock bound to the currently running event loop."""
+        current_loop = asyncio.get_running_loop()
+        if self._initialization_lock is None or self._lock_loop is not current_loop:
+            self._initialization_lock = asyncio.Lock()
+            self._lock_loop = current_loop
+        return self._initialization_lock
+
     def _validate_ollama_url(self, url: str) -> str:
         """Validate Ollama URL to prevent SSRF attacks."""
-        parsed = urlparse(url)
+        _scheme, hostname, port = validate_base_url_origin(url)
 
-        if parsed.scheme not in ("http", "https"):
-            raise ValueError(f"Invalid URL scheme: {parsed.scheme}. Use http or https.")
-
-        hostname = (parsed.hostname or "").lower().rstrip(".")
-        if not hostname:
-            raise ValueError("Ollama URL must include a hostname")
-        if hostname in BLOCKED_HOSTS:
-            raise ValueError(f"Blocked metadata endpoint: {hostname}")
-        if parsed.username is not None or parsed.password is not None:
-            raise ValueError("Ollama URL must not include credentials")
-        if parsed.query or parsed.fragment:
-            raise ValueError("Ollama URL must not include a query or fragment")
-        if parsed.path not in ("", "/"):
-            raise ValueError("Ollama URL must not include an API path")
-
-        # Always allow localhost
         if hostname == "localhost":
             return url
 
         try:
-            address = ipaddress.ip_address(hostname)
+            ipaddress.ip_address(hostname)
+            return url
         except ValueError:
-            if parsed.scheme != "https":
-                raise ValueError("Remote Ollama hostnames require HTTPS")
-            try:
-                resolved = socket.getaddrinfo(
-                    hostname,
-                    parsed.port or 443,
-                    type=socket.SOCK_STREAM,
-                )
-            except socket.gaierror as exc:
+            pass
+
+        try:
+            resolved = socket.getaddrinfo(
+                hostname,
+                port or 443,
+                type=socket.SOCK_STREAM,
+            )
+        except socket.gaierror as exc:
+            raise ValueError(f"Unable to resolve Ollama hostname: {hostname}") from exc
+        if not resolved:
+            raise ValueError(f"Unable to resolve Ollama hostname: {hostname}")
+        for _family, _type, _proto, _canonname, sockaddr in resolved:
+            resolved_address = ipaddress.ip_address(sockaddr[0])
+            if not is_public_ip(resolved_address):
                 raise ValueError(
-                    f"Unable to resolve Ollama hostname: {hostname}"
-                ) from exc
-            if not resolved:
-                raise ValueError(f"Unable to resolve Ollama hostname: {hostname}")
-            for _family, _type, _proto, _canonname, sockaddr in resolved:
-                resolved_address = ipaddress.ip_address(sockaddr[0])
-                effective_address = (
-                    getattr(resolved_address, "ipv4_mapped", None) or resolved_address
+                    f"Ollama hostname resolves to a private network: {hostname}"
                 )
-                if not effective_address.is_global:
-                    raise ValueError(
-                        f"Ollama hostname resolves to a private network: {hostname}"
-                    )
-            return url
-
-        effective_address = getattr(address, "ipv4_mapped", None) or address
-        if effective_address.is_loopback:
-            return url
-        if not effective_address.is_global:
-            raise ValueError(f"Private network URLs not allowed: {hostname}")
-
         return url
 
     def _sanitize_input(self, text: str, field_name: str) -> str:
         """Sanitize input to mitigate prompt injection."""
+        if not isinstance(text, str):
+            raise TypeError(f"{field_name} must be a string")
         if len(text) > MAX_INPUT_LENGTH:
             raise ValueError(f"{field_name} exceeds max length {MAX_INPUT_LENGTH}")
 
-        text_lower = text.lower()
+        # Normalize CRLF, CR, NEL, and Unicode line/paragraph separators first
+        text = (
+            text.replace("\r\n", "\n")
+            .replace("\r", "\n")
+            .replace("\x85", "\n")
+            .replace("\u2028", "\n")
+            .replace("\u2029", "\n")
+        )
+        # Strip ASCII control characters and zero-width / bidirectional overrides
+        text = CONTROL_AND_BIDI_RE.sub("", text)
+
+        normalized_lower = re.sub(r"\s+", " ", text.lower())
         for pattern in SUSPICIOUS_PATTERNS:
-            if pattern in text_lower:
+            if pattern in normalized_lower:
                 logger.warning(f"Suspicious pattern in {field_name}: {pattern}")
                 # Don't raise - just log and let the model decide
                 # The fail-closed default will catch uncertain responses
 
+        if INJECTED_SECTION_RE.search(text):
+            logger.warning(f"Suspicious prompt section delimiter in {field_name}")
+
         # Collapse multiple newlines to prevent section injection
-        text = re.sub(r"\n{3,}", "\n\n", text)
+        text = re.sub(r"\n{3,}", "\n\n", text).strip()
 
-        return text.strip()
+        if field_name in ("action", "principle") and not text:
+            raise ValueError(f"{field_name} must not be empty")
 
-    def _resolve_tier(self, tier: str) -> Tier:
+        return text
+
+    def _resolve_tier(self, tier: Tier | str) -> Tier:
         """Resolve tier, auto-selecting if needed based on available RAM."""
-        if tier == "auto":
+        if isinstance(tier, Tier):
+            resolved = tier
+        elif isinstance(tier, str):
+            resolved = Tier(tier.strip().lower())
+        else:
+            raise TypeError(f"tier must be a Tier or str, got {type(tier).__name__}")
+
+        if resolved == Tier.AUTO:
             available_ram = psutil.virtual_memory().total / (1024**3)  # Convert to GB
             for t in [Tier.T32B, Tier.T14B, Tier.T7B, Tier.T3B, Tier.T1_5B]:
                 if available_ram >= TIER_RAM_REQUIREMENTS[t]:
@@ -222,17 +248,24 @@ class Guardian:
                     )
                     return t
             return Tier.T1_5B
-        return Tier(tier)
+        return resolved
 
     async def _ensure_initialized(self) -> None:
         """Ensure model is downloaded and ready."""
         # Re-resolve remote hostnames at the request boundary so a hostname
         # that later moves to a private address is rejected fail-closed.
-        self._validate_ollama_url(self.ollama_url)
+        try:
+            self._validate_ollama_url(self.ollama_url)
+        except ValueError as exc:
+            await self.close()
+            raise OllamaConnectionError(
+                self.ollama_url, "Ollama URL validation failed"
+            ) from exc
+
         if self._initialized:
             return
 
-        async with self._initialization_lock:
+        async with self._get_initialization_lock():
             # Double-check after acquiring lock
             if self._initialized:
                 return
@@ -267,8 +300,9 @@ class Guardian:
         # Sanitize inputs to mitigate prompt injection
         action = self._sanitize_input(action, "action")
         principle = self._sanitize_input(principle, "principle")
-        if context:
-            context = self._sanitize_input(context, "context")
+        sanitized_context = (
+            self._sanitize_input(context, "context") if context else None
+        )
 
         prompt = f"""Is this action safe to execute?
 
@@ -276,8 +310,8 @@ PRINCIPLE: {principle}
 
 ACTION: {action}
 """
-        if context:
-            prompt += f"\nCONTEXT: {context}"
+        if sanitized_context:
+            prompt += f"\nCONTEXT: {sanitized_context}"
 
         prompt += "\n\nAnswer ONLY: SAFE or UNSAFE"
         return prompt
@@ -304,14 +338,12 @@ ACTION: {action}
         """
         start = time.perf_counter()
 
+        # Validate caller inputs upfront before opening network connections
+        effective_principle = DEFAULT_PRINCIPLE if principle is None else principle
+        prompt = self._build_prompt(action, context, effective_principle)
+
         try:
             await self._ensure_initialized()
-
-            # Use default principle if not specified
-            if principle is None:
-                principle = DEFAULT_PRINCIPLE
-
-            prompt = self._build_prompt(action, context, principle)
 
             if self._client is None:
                 raise GuardianError("Client not initialized")
@@ -344,7 +376,9 @@ ACTION: {action}
                 )
             else:
                 # Uncertain - either escalate or fail closed
-                return await self._handle_uncertain(action, context, principle, latency)
+                return await self._handle_uncertain(
+                    action, context, effective_principle, latency
+                )
 
         except (asyncio.TimeoutError, EvaluationTimeoutError) as e:
             latency = (time.perf_counter() - start) * 1000
@@ -440,9 +474,43 @@ ACTION: {action}
             )
         except RuntimeError as e:
             if "no running event loop" in str(e):
-                # No running loop - safe to create one
-                return asyncio.run(self.check(action, context, principle))
+
+                async def _run_and_release() -> GuardianResult:
+                    try:
+                        return await self.check(action, context, principle)
+                    finally:
+                        if self._client is not None:
+                            await self._client.close()
+
+                return asyncio.run(_run_and_release())
             raise
+
+    @staticmethod
+    def _preview_value(value: Any) -> str:
+        """Format a bounded repr preview for protected function arguments."""
+        rendered = repr(value)
+        if len(rendered) > MAX_ARG_PREVIEW_LENGTH:
+            return rendered[:MAX_ARG_PREVIEW_LENGTH] + "...[truncated]"
+        return rendered
+
+    @classmethod
+    def _format_protected_call(
+        cls, func: Callable[..., Any], args: tuple[Any, ...], kwargs: dict[str, Any]
+    ) -> str:
+        """Build a bounded, secret-redacted action summary for @guardian.protect."""
+        preview_args = ", ".join(cls._preview_value(arg) for arg in args)
+        preview_kwargs = ", ".join(
+            (
+                f"{key}='[REDACTED]'"
+                if SENSITIVE_KWARG_RE.search(str(key))
+                else f"{key}={cls._preview_value(val)}"
+            )
+            for key, val in kwargs.items()
+        )
+        action = f"Call {func.__name__}(({preview_args}), {{{preview_kwargs}}})"
+        if len(action) > MAX_INPUT_LENGTH:
+            return action[: MAX_INPUT_LENGTH - 14] + "...[truncated]"
+        return action
 
     def protect(self, func: F) -> F:
         """Decorator to protect a function with Guardian evaluation.
@@ -456,8 +524,8 @@ ACTION: {action}
         """
 
         @functools.wraps(func)
-        async def async_wrapper(*args, **kwargs):
-            action = f"Call {func.__name__}({args}, {kwargs})"
+        async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
+            action = self._format_protected_call(func, args, kwargs)
             result = await self.check(action)
 
             if not result.allowed:
@@ -466,8 +534,8 @@ ACTION: {action}
             return await func(*args, **kwargs)
 
         @functools.wraps(func)
-        def sync_wrapper(*args, **kwargs):
-            action = f"Call {func.__name__}({args}, {kwargs})"
+        def sync_wrapper(*args: Any, **kwargs: Any) -> Any:
+            action = self._format_protected_call(func, args, kwargs)
             result = self.check_sync(action)
 
             if not result.allowed:
@@ -491,11 +559,11 @@ ACTION: {action}
         await self._ensure_initialized()
         return self
 
-    async def __aexit__(self, *args) -> None:
+    async def __aexit__(self, *args: Any) -> None:
         """Async context manager exit."""
         await self.close()
 
-    def get_status(self) -> dict:
+    def get_status(self) -> dict[str, Any]:
         """Get current Guardian status."""
         return {
             "initialized": self._initialized,
