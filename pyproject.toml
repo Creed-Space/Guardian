@@ -12,7 +12,7 @@ authors = [{name = "Creed Space", email = "hello@creed.space"}]
 requires-python = ">=3.10"
 dependencies = [
     "httpx>=0.24.0,<1.0.0",
-    "psutil>=5.9.0,<6.0.0",
+    "psutil>=5.9.0,<8.0.0",
 ]
 keywords = ["ai", "safety", "constitutional", "llm", "guardian", "ollama", "agentic"]
 classifiers = [
@@ -70,4 +70,4 @@ warn_unused_ignores = true
 disallow_untyped_defs = false
 explicit_package_bases = true
 follow_imports = "silent"
-exclude = ["build", "dist", ".venv", "tests"]
+exclude = ["build", "dist", ".venv", "tests", "creed_guardian/tests"]

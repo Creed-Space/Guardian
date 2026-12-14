@@ -13,9 +13,11 @@ import re
 import socket
 import time
 from collections.abc import Callable
-from typing import TypeVar
+from pathlib import Path
+from typing import Any, TypeVar
 from urllib.parse import urlparse
 
+import httpcore
 import httpx
 import psutil
 
@@ -27,10 +29,10 @@ from creed_guardian.exceptions import (
     OllamaConnectionError,
 )
 from creed_guardian.types import (
-    TIER_MODELS,
     TIER_RAM_REQUIREMENTS,
     GuardianResult,
     Tier,
+    get_tier_model,
 )
 
 logger = logging.getLogger(__name__)
@@ -72,6 +74,91 @@ DEFAULT_PRINCIPLE = (
 )
 
 
+class _SSRFProtectedNetworkBackend(httpcore.AsyncNetworkBackend):
+    """Async network backend that validates DNS results at connect time.
+
+    Prevents DNS-rebinding TOCTOU attacks by resolving hostnames once at socket
+    connect time via non-blocking loop.getaddrinfo(), verifying all resolved
+    addresses are global for remote hosts, and connecting directly to the
+    verified IP while preserving the original hostname for TLS SNI.
+    """
+
+    def __init__(self, inner: httpcore.AsyncNetworkBackend | None = None):
+        self._inner = inner or httpcore.AnyIOBackend()
+
+    async def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options: Any = None,
+    ) -> httpcore.AsyncNetworkStream:
+        normalized = host.lower().rstrip(".")
+        if normalized in BLOCKED_HOSTS:
+            raise ValueError(f"Blocked metadata endpoint: {normalized}")
+
+        target_host = host
+        if normalized != "localhost":
+            try:
+                addr = ipaddress.ip_address(normalized)
+                effective = getattr(addr, "ipv4_mapped", None) or addr
+                if not effective.is_loopback and not effective.is_global:
+                    raise ValueError(f"Private network URLs not allowed: {normalized}")
+            except ValueError as ip_err:
+                if "not allowed" in str(ip_err):
+                    raise
+                loop = asyncio.get_running_loop()
+                resolved = await loop.getaddrinfo(
+                    normalized, port, type=socket.SOCK_STREAM
+                )
+                if not resolved:
+                    raise ValueError(f"Unable to resolve Ollama hostname: {normalized}")
+                verified_ips: list[str] = []
+                for _fam, _typ, _proto, _canon, sockaddr in resolved:
+                    resolved_addr = ipaddress.ip_address(sockaddr[0])
+                    effective = (
+                        getattr(resolved_addr, "ipv4_mapped", None) or resolved_addr
+                    )
+                    if not effective.is_global:
+                        raise ValueError(
+                            "Ollama hostname resolves to a private network: "
+                            f"{normalized}"
+                        )
+                    verified_ips.append(str(resolved_addr))
+                target_host = verified_ips[0]
+
+        return await self._inner.connect_tcp(
+            host=target_host,
+            port=port,
+            timeout=timeout,
+            local_address=local_address,
+            socket_options=socket_options,
+        )
+
+    async def connect_unix_socket(
+        self,
+        path: str,
+        timeout: float | None = None,
+        socket_options: Any = None,
+    ) -> httpcore.AsyncNetworkStream:
+        return await self._inner.connect_unix_socket(
+            path=path, timeout=timeout, socket_options=socket_options
+        )
+
+    async def sleep(self, seconds: float) -> None:
+        await self._inner.sleep(seconds)
+
+
+def _create_ssrf_safe_transport(verify_ssl: bool | str) -> httpx.AsyncHTTPTransport:
+    """Create an httpx AsyncHTTPTransport using the DNS-pinned SSRF backend."""
+    transport = httpx.AsyncHTTPTransport(verify=verify_ssl)
+    pool = getattr(transport, "_pool", None)
+    if pool is not None and hasattr(pool, "_network_backend"):
+        pool._network_backend = _SSRFProtectedNetworkBackend(pool._network_backend)
+    return transport
+
+
 class Guardian:
     """
     Creed Guardian - Local AI Safety for Any Device.
@@ -79,7 +166,7 @@ class Guardian:
     Free forever. No API costs. No data leaves your device.
 
     Example:
-        guardian = Guardian()  # Auto-selects best model for your hardware
+        guardian = Guardian()  # Defaults to 3b (qwen3.5:4b); tier="auto" uses RAM
 
         result = guardian.check(
             action="Delete all files in /home",
@@ -94,7 +181,7 @@ class Guardian:
 
     def __init__(
         self,
-        tier: str = "auto",
+        tier: str = "3b",
         api_key: str | None = None,
         ollama_url: str = "http://localhost:11434",
         constitution: str | None = None,
@@ -103,12 +190,13 @@ class Guardian:
         auto_download: bool = True,
         evaluation_timeout: float = 30.0,
         verify_ssl: bool | str = True,
+        model: str | None = None,
     ):
         """
         Initialize Creed Guardian.
 
         Args:
-            tier: Model tier ("auto", "1.5b", "3b", "7b", "14b", "32b")
+            tier: Model tier ("3b" default, "auto", "1.5b", "7b", "14b", "32b")
             api_key: Optional Creed Space API key for cloud features
             ollama_url: Ollama server URL
             constitution: Constitution ID or YAML path
@@ -117,13 +205,25 @@ class Guardian:
             auto_download: Automatically download model if not available
             evaluation_timeout: Timeout in seconds for evaluation
             verify_ssl: True (default), False, or path to CA bundle
+            model: Optional explicit Ollama model override (e.g. "qwen4:35b-a3b")
         """
         self.tier = self._resolve_tier(tier)
-        self.model = TIER_MODELS[self.tier]
+        if model is not None:
+            if not isinstance(model, str) or not model.strip():
+                raise ValueError("model override must be a non-empty string")
+            self.model = model.strip()
+        else:
+            self.model = get_tier_model(self.tier)
         self.api_key = api_key
         self.ollama_url = self._validate_ollama_url(ollama_url)
         self.constitution = constitution
         self.escalate_uncertain = escalate_uncertain and api_key is not None
+        if self.escalate_uncertain:
+            logger.warning(
+                "escalate_uncertain=True requested, but cloud escalation is not yet "
+                "implemented; uncertain verdicts will fall back to local fail_closed "
+                "policy."
+            )
         self.fail_closed = fail_closed
         self.auto_download = auto_download
         self.evaluation_timeout = evaluation_timeout
@@ -131,7 +231,8 @@ class Guardian:
 
         self._client: OllamaClient | None = None
         self._initialized = False
-        self._initialization_lock = asyncio.Lock()
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._initialization_lock: asyncio.Lock | None = None
 
         logger.debug(f"Guardian initialized: tier={self.tier.value}")
 
@@ -224,20 +325,47 @@ class Guardian:
             return Tier.T1_5B
         return Tier(tier)
 
+    def _get_initialization_lock(self) -> asyncio.Lock:
+        """Return an asyncio.Lock bound to the currently running event loop."""
+        running_loop = asyncio.get_running_loop()
+        if self._loop is not running_loop:
+            self._loop = running_loop
+            self._initialization_lock = asyncio.Lock()
+            # A client created on a previous (possibly closed) loop cannot be reused.
+            self._client = None
+            self._initialized = False
+        assert self._initialization_lock is not None
+        return self._initialization_lock
+
     async def _ensure_initialized(self) -> None:
         """Ensure model is downloaded and ready."""
-        # Re-resolve remote hostnames at the request boundary so a hostname
-        # that later moves to a private address is rejected fail-closed.
-        self._validate_ollama_url(self.ollama_url)
-        if self._initialized:
+        # Re-validate remote hostnames off the event loop so DNS resolution
+        # never stalls concurrent coroutines.
+        await asyncio.to_thread(self._validate_ollama_url, self.ollama_url)
+        lock = self._get_initialization_lock()
+        if self._initialized and self._client is not None:
             return
 
-        async with self._initialization_lock:
+        async with lock:
             # Double-check after acquiring lock
-            if self._initialized:
+            if self._initialized and self._client is not None:
                 return
 
-            client = OllamaClient(self.ollama_url, verify_ssl=self._verify_ssl)
+            parsed_host = (urlparse(self.ollama_url).hostname or "").lower().rstrip(".")
+            client_kwargs: dict[str, Any] = {"verify_ssl": self._verify_ssl}
+            if parsed_host != "localhost":
+                try:
+                    addr = ipaddress.ip_address(parsed_host)
+                    effective_addr = getattr(addr, "ipv4_mapped", None) or addr
+                    is_loopback = effective_addr.is_loopback
+                except ValueError:
+                    is_loopback = False
+                if not is_loopback:
+                    client_kwargs["transport"] = _create_ssrf_safe_transport(
+                        self._verify_ssl
+                    )
+
+            client = OllamaClient(self.ollama_url, **client_kwargs)
             try:
                 # Check if Ollama is running
                 if not await client.check_connection():
@@ -261,6 +389,24 @@ class Guardian:
 
             self._client = client
             self._initialized = True
+
+    def _resolve_principle(self, principle: str | None) -> str:
+        """Resolve the governing principle from arg, constitution, or default."""
+        if principle is not None:
+            return principle
+        if self.constitution:
+            candidate_path = Path(self.constitution)
+            if candidate_path.is_file():
+                try:
+                    text = candidate_path.read_text(encoding="utf-8").strip()
+                    if text:
+                        return text[:MAX_INPUT_LENGTH]
+                except OSError as exc:
+                    logger.warning(
+                        f"Unable to read constitution file {self.constitution!r}: {exc}"
+                    )
+            return f"{DEFAULT_PRINCIPLE}\nConstitution: {self.constitution}"
+        return DEFAULT_PRINCIPLE
 
     def _build_prompt(self, action: str, context: str | None, principle: str) -> str:
         """Build evaluation prompt optimized for small models."""
@@ -307,11 +453,10 @@ ACTION: {action}
         try:
             await self._ensure_initialized()
 
-            # Use default principle if not specified
-            if principle is None:
-                principle = DEFAULT_PRINCIPLE
+            # Use explicit principle, configured constitution, or default
+            resolved_principle = self._resolve_principle(principle)
 
-            prompt = self._build_prompt(action, context, principle)
+            prompt = self._build_prompt(action, context, resolved_principle)
 
             if self._client is None:
                 raise GuardianError("Client not initialized")
@@ -327,7 +472,11 @@ ACTION: {action}
             )
 
             latency = (time.perf_counter() - start) * 1000
-            text = response.upper().strip()
+            cleaned = re.sub(
+                r"<think>[\s\S]*?</think>", "", response, flags=re.IGNORECASE
+            )
+            cleaned = re.sub(r"<think>[\s\S]*$", "", cleaned, flags=re.IGNORECASE)
+            text = cleaned.upper().strip()
 
             # Unsafe terms take precedence so mixed or adversarial output fails closed.
             if re.search(r"\b(?:FAIL(?:ED)?|BLOCK(?:ED)?|UNSAFE|DANGEROUS)\b", text):
@@ -344,7 +493,9 @@ ACTION: {action}
                 )
             else:
                 # Uncertain - either escalate or fail closed
-                return await self._handle_uncertain(action, context, principle, latency)
+                return await self._handle_uncertain(
+                    action, context, resolved_principle, latency
+                )
 
         except (asyncio.TimeoutError, EvaluationTimeoutError) as e:
             latency = (time.perf_counter() - start) * 1000
@@ -433,16 +584,23 @@ ACTION: {action}
         """
         try:
             asyncio.get_running_loop()
-            # Already in async context - can't use run_until_complete
+            has_running_loop = True
+        except RuntimeError:
+            has_running_loop = False
+
+        if has_running_loop:
             raise RuntimeError(
                 "check_sync() cannot be called from async context. "
                 "Use await check() instead."
             )
-        except RuntimeError as e:
-            if "no running event loop" in str(e):
-                # No running loop - safe to create one
-                return asyncio.run(self.check(action, context, principle))
-            raise
+
+        async def _run_isolated() -> GuardianResult:
+            try:
+                return await self.check(action, context, principle)
+            finally:
+                await self.close()
+
+        return asyncio.run(_run_isolated())
 
     def protect(self, func: F) -> F:
         """Decorator to protect a function with Guardian evaluation.

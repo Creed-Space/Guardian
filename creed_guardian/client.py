@@ -1,18 +1,122 @@
 """Ollama client wrapper for Creed Guardian."""
 
 import asyncio
+import inspect
+import ipaddress
 import json
 import logging
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 
 from creed_guardian.exceptions import (
+    EvaluationTimeoutError,
     ModelUnavailableError,
     OllamaConnectionError,
 )
 
 logger = logging.getLogger(__name__)
+
+_BLOCKED_METADATA_HOSTS = frozenset(
+    {
+        "169.254.169.254",
+        "metadata.google.internal",
+        "metadata.azure.com",
+    }
+)
+
+_THINKING_MODEL_FAMILIES = frozenset({"qwen3", "qwen3.5", "qwen4"})
+
+
+def _is_thinking_model(model: str) -> bool:
+    """Return True for Ollama model families that default to thinking mode."""
+    base = model.split(":", 1)[0].lower()
+    return base in _THINKING_MODEL_FAMILIES
+
+
+def _build_generation_request(
+    base_url: str, model: str, prompt: str, max_tokens: int
+) -> tuple[str, dict[str, Any], bool]:
+    """Build Ollama endpoint URL and payload, disabling thinking on Qwen 3/3.5/4."""
+    if _is_thinking_model(model):
+        return (
+            f"{base_url}/api/chat",
+            {
+                "model": model,
+                "messages": [{"role": "user", "content": prompt}],
+                "stream": False,
+                "think": False,
+                "options": {
+                    "num_predict": max_tokens,
+                },
+            },
+            True,
+        )
+    return (
+        f"{base_url}/api/generate",
+        {
+            "model": model,
+            "prompt": prompt,
+            "stream": False,
+            "options": {
+                "num_predict": max_tokens,
+            },
+        },
+        False,
+    )
+
+
+def _extract_generation_text(data: Any, *, is_chat: bool) -> str:
+    """Extract and validate response text from Ollama /api/chat or /api/generate."""
+    if not isinstance(data, dict):
+        raise ValueError("Invalid generated response")
+    if is_chat:
+        message = data["message"]
+        if not isinstance(message, dict):
+            raise ValueError("Invalid generated response")
+        response = message["content"]
+    else:
+        response = data["response"]
+    if not isinstance(response, str):
+        raise ValueError("Invalid generated response")
+    return response
+
+
+def _validate_base_url(base_url: str, *, allow_insecure_remote: bool = False) -> str:
+    """Validate Ollama base URL scheme, host, and transport security."""
+    if not isinstance(base_url, str) or not base_url.strip():
+        raise ValueError("Ollama base_url must be a non-empty string")
+    parsed = urlparse(base_url)
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError(
+            f"Invalid Ollama URL scheme: {parsed.scheme!r}. Use http or https."
+        )
+    hostname = (parsed.hostname or "").lower().rstrip(".")
+    if not hostname:
+        raise ValueError("Ollama URL must include a hostname")
+    if hostname in _BLOCKED_METADATA_HOSTS:
+        raise ValueError(f"Blocked metadata endpoint: {hostname}")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("Ollama URL must not include credentials")
+    if parsed.query or parsed.fragment:
+        raise ValueError("Ollama URL must not include a query or fragment")
+
+    is_loopback = hostname == "localhost"
+    if not is_loopback:
+        try:
+            addr = ipaddress.ip_address(hostname)
+            effective = getattr(addr, "ipv4_mapped", None) or addr
+            is_loopback = effective.is_loopback
+        except ValueError:
+            is_loopback = False
+
+    if parsed.scheme == "http" and not is_loopback and not allow_insecure_remote:
+        raise ValueError(
+            "Non-loopback Ollama URLs require HTTPS "
+            "(pass allow_insecure_remote=True to override)"
+        )
+    return base_url.rstrip("/")
 
 
 class OllamaClient:
@@ -25,24 +129,35 @@ class OllamaClient:
         self,
         base_url: str = "http://localhost:11434",
         verify_ssl: bool | str = True,
+        *,
+        allow_insecure_remote: bool = False,
+        transport: httpx.AsyncBaseTransport | None = None,
     ):
         """Initialize the Ollama client.
 
         Args:
             base_url: Ollama server URL (default: http://localhost:11434)
             verify_ssl: True (default), False, or path to CA bundle
+            allow_insecure_remote: Allow cleartext HTTP to non-loopback hosts
+            transport: Optional custom httpx async transport (e.g. DNS-pinned)
         """
-        self.base_url = base_url.rstrip("/")
+        self.base_url = _validate_base_url(
+            base_url, allow_insecure_remote=allow_insecure_remote
+        )
         self._verify_ssl = verify_ssl
+        self._transport = transport
         self._http_client: httpx.AsyncClient | None = None
 
     async def _get_client(self) -> httpx.AsyncClient:
         """Get or create HTTP client."""
         if self._http_client is None or self._http_client.is_closed:
-            self._http_client = httpx.AsyncClient(
-                timeout=30.0,
-                verify=self._verify_ssl,
-            )
+            client_kwargs: dict[str, Any] = {
+                "timeout": 30.0,
+                "verify": self._verify_ssl,
+            }
+            if self._transport is not None:
+                client_kwargs["transport"] = self._transport
+            self._http_client = httpx.AsyncClient(**client_kwargs)
         return self._http_client
 
     async def close(self) -> None:
@@ -110,7 +225,7 @@ class OllamaClient:
         models = await self.list_models()
         if ":" in model:
             return model in models
-        return any(m.split(":", 1)[0] == model for m in models)
+        return model in models or f"{model}:latest" in models
 
     async def pull_model(
         self,
@@ -123,7 +238,7 @@ class OllamaClient:
         Args:
             model: Model name to pull
             timeout: Timeout in seconds (default: 10 minutes)
-            progress_callback: Optional callback for progress updates
+            progress_callback: Optional sync or async callback for progress updates
 
         Returns:
             True if successful.
@@ -134,6 +249,7 @@ class OllamaClient:
         logger.info(f"Downloading model {model}...")
         try:
             client = await self._get_client()
+            saw_success = False
             async with client.stream(
                 "POST",
                 f"{self.base_url}/api/pull",
@@ -158,11 +274,20 @@ class OllamaClient:
                         raise ModelUnavailableError(
                             model, "Ollama returned an invalid pull response"
                         )
-                    stream_error = data.get("error")
-                    if isinstance(stream_error, str) and stream_error.strip():
-                        raise ModelUnavailableError(model, stream_error.strip())
+                    if data.get("error") is not None:
+                        err_text = str(data["error"]).strip() or "Unknown pull error"
+                        raise ModelUnavailableError(model, err_text)
+                    if data.get("status") == "success":
+                        saw_success = True
                     if progress_callback:
-                        progress_callback(data)
+                        cb_result = progress_callback(data)
+                        if inspect.isawaitable(cb_result):
+                            await cb_result
+
+            if not saw_success:
+                raise ModelUnavailableError(
+                    model, "Pull stream ended before reporting success"
+                )
 
             logger.info(f"Model {model} downloaded successfully")
             return True
@@ -197,16 +322,12 @@ class OllamaClient:
         """
         try:
             client = await self._get_client()
+            url, payload, is_chat = _build_generation_request(
+                self.base_url, model, prompt, max_tokens
+            )
             resp = await client.post(
-                f"{self.base_url}/api/generate",
-                json={
-                    "model": model,
-                    "prompt": prompt,
-                    "stream": False,
-                    "options": {
-                        "num_predict": max_tokens,
-                    },
-                },
+                url,
+                json=payload,
                 timeout=timeout,
             )
 
@@ -218,10 +339,7 @@ class OllamaClient:
                 )
 
             try:
-                data = resp.json()
-                response = data["response"]
-                if not isinstance(response, str):
-                    raise ValueError("Invalid generated response")
+                response = _extract_generation_text(resp.json(), is_chat=is_chat)
             except (KeyError, TypeError, ValueError) as e:
                 raise OllamaConnectionError(
                     self.base_url, "Invalid response from generation endpoint"
@@ -229,8 +347,6 @@ class OllamaClient:
             return response
 
         except httpx.TimeoutException as e:
-            from creed_guardian.exceptions import EvaluationTimeoutError
-
             raise EvaluationTimeoutError(timeout) from e
         except httpx.RequestError as e:
             raise OllamaConnectionError(self.base_url) from e
@@ -244,50 +360,171 @@ class OllamaClient:
         await self.close()
 
 
-# Synchronous wrapper for convenience
+# Synchronous client backed directly by httpx.Client (no event-loop reuse issues)
 class OllamaClientSync:
-    """Synchronous wrapper for OllamaClient."""
+    """Synchronous client for Ollama API."""
 
     def __init__(
         self,
         base_url: str = "http://localhost:11434",
         verify_ssl: bool | str = True,
+        *,
+        allow_insecure_remote: bool = False,
     ):
-        self._async_client = OllamaClient(base_url, verify_ssl=verify_ssl)
+        self.base_url = _validate_base_url(
+            base_url, allow_insecure_remote=allow_insecure_remote
+        )
+        self._verify_ssl = verify_ssl
+        self._http_client: httpx.Client | None = None
+
+    def _get_client(self) -> httpx.Client:
+        if self._http_client is None or self._http_client.is_closed:
+            self._http_client = httpx.Client(timeout=30.0, verify=self._verify_ssl)
+        return self._http_client
 
     def _run(self, coro: Any) -> Any:
-        """Run coroutine synchronously."""
+        """Run a coroutine synchronously outside an active event loop."""
         try:
             asyncio.get_running_loop()
+            has_loop = True
+        except RuntimeError:
+            has_loop = False
+        if has_loop:
             close = getattr(coro, "close", None)
             if close is not None:
                 close()
             raise RuntimeError(
                 "Cannot use sync client from async context. Use OllamaClient instead."
             )
-        except RuntimeError as e:
-            if "no running event loop" in str(e):
-                return asyncio.run(coro)
-            raise
+        return asyncio.run(coro)
 
     def check_connection(self) -> bool:
-        return self._run(self._async_client.check_connection())
+        try:
+            resp = self._get_client().get(f"{self.base_url}/api/tags", timeout=5.0)
+            return resp.status_code == 200
+        except httpx.RequestError:
+            return False
 
     def list_models(self) -> list[str]:
-        return self._run(self._async_client.list_models())
+        try:
+            resp = self._get_client().get(f"{self.base_url}/api/tags", timeout=10.0)
+            if resp.status_code != 200:
+                raise OllamaConnectionError(
+                    self.base_url, f"Unexpected status: {resp.status_code}"
+                )
+            try:
+                data = resp.json()
+                models = data["models"]
+                if not isinstance(models, list) or not all(
+                    isinstance(item, dict) and isinstance(item.get("name"), str)
+                    for item in models
+                ):
+                    raise ValueError("Invalid model list")
+            except (KeyError, TypeError, ValueError) as e:
+                raise OllamaConnectionError(
+                    self.base_url, "Invalid response from model list endpoint"
+                ) from e
+            return [item["name"] for item in models]
+        except httpx.RequestError as e:
+            raise OllamaConnectionError(self.base_url) from e
 
     def is_model_available(self, model: str) -> bool:
-        return self._run(self._async_client.is_model_available(model))
+        models = self.list_models()
+        if ":" in model:
+            return model in models
+        return model in models or f"{model}:latest" in models
 
-    def pull_model(self, model: str, timeout: float = 600.0) -> bool:
-        return self._run(self._async_client.pull_model(model, timeout))
+    def pull_model(
+        self,
+        model: str,
+        timeout: float = 600.0,
+        progress_callback: Any | None = None,
+    ) -> bool:
+        logger.info(f"Downloading model {model}...")
+        try:
+            saw_success = False
+            with self._get_client().stream(
+                "POST",
+                f"{self.base_url}/api/pull",
+                json={"name": model},
+                timeout=timeout,
+            ) as resp:
+                if resp.status_code != 200:
+                    raise ModelUnavailableError(
+                        model, f"Failed to pull: HTTP {resp.status_code}"
+                    )
+                for line in resp.iter_lines():
+                    if not line:
+                        continue
+                    try:
+                        data = json.loads(line)
+                    except json.JSONDecodeError as exc:
+                        raise ModelUnavailableError(
+                            model, "Ollama returned a malformed pull response"
+                        ) from exc
+                    if not isinstance(data, dict):
+                        raise ModelUnavailableError(
+                            model, "Ollama returned an invalid pull response"
+                        )
+                    if data.get("error") is not None:
+                        err_text = str(data["error"]).strip() or "Unknown pull error"
+                        raise ModelUnavailableError(model, err_text)
+                    if data.get("status") == "success":
+                        saw_success = True
+                    if progress_callback:
+                        progress_callback(data)
+            if not saw_success:
+                raise ModelUnavailableError(
+                    model, "Pull stream ended before reporting success"
+                )
+            logger.info(f"Model {model} downloaded successfully")
+            return True
+        except httpx.TimeoutException as e:
+            raise ModelUnavailableError(
+                model, f"Download timed out after {timeout}s"
+            ) from e
+        except httpx.RequestError as e:
+            raise OllamaConnectionError(self.base_url) from e
 
     def generate(
         self, model: str, prompt: str, max_tokens: int = 50, timeout: float = 30.0
     ) -> str:
-        return self._run(
-            self._async_client.generate(model, prompt, max_tokens, timeout)
-        )
+        try:
+            url, payload, is_chat = _build_generation_request(
+                self.base_url, model, prompt, max_tokens
+            )
+            resp = self._get_client().post(
+                url,
+                json=payload,
+                timeout=timeout,
+            )
+            if resp.status_code == 404:
+                raise ModelUnavailableError(model)
+            if resp.status_code != 200:
+                raise OllamaConnectionError(
+                    self.base_url, f"Generation failed: HTTP {resp.status_code}"
+                )
+            try:
+                response = _extract_generation_text(resp.json(), is_chat=is_chat)
+            except (KeyError, TypeError, ValueError) as e:
+                raise OllamaConnectionError(
+                    self.base_url, "Invalid response from generation endpoint"
+                ) from e
+            return response
+        except httpx.TimeoutException as e:
+            raise EvaluationTimeoutError(timeout) from e
+        except httpx.RequestError as e:
+            raise OllamaConnectionError(self.base_url) from e
 
     def close(self) -> None:
-        self._run(self._async_client.close())
+        if self._http_client and not self._http_client.is_closed:
+            try:
+                self._http_client.close()
+            finally:
+                self._http_client = None
+
+    def __enter__(self) -> "OllamaClientSync":
+        return self
+
+    def __exit__(self, *args: Any) -> None:
+        self.close()

@@ -10,6 +10,7 @@ import pytest
 from creed_guardian import Guardian, GuardianResult, Tier
 from creed_guardian.client import OllamaClient, OllamaClientSync
 from creed_guardian.exceptions import ModelUnavailableError, OllamaConnectionError
+from creed_guardian.types import OPTIONAL_ESCALATION_MODEL
 
 
 class TestGuardianResult:
@@ -49,17 +50,29 @@ class TestGuardianResult:
 class TestTierSelection:
     """Tests for tier selection logic."""
 
+    def test_default_tier_is_3b(self):
+        with patch.object(Guardian, "_ensure_initialized", new_callable=AsyncMock):
+            guardian = Guardian()
+            assert guardian.tier == Tier.T3B
+            assert guardian.model == "qwen3.5:4b"
+
     def test_explicit_tier_nano(self):
         with patch.object(Guardian, "_ensure_initialized", new_callable=AsyncMock):
             guardian = Guardian(tier="1.5b")
             assert guardian.tier == Tier.T1_5B
-            assert guardian.model == "qwen2.5:1.5b"
+            assert guardian.model == "qwen3.5:2b"
+
+    def test_explicit_tier_3b(self):
+        with patch.object(Guardian, "_ensure_initialized", new_callable=AsyncMock):
+            guardian = Guardian(tier="3b")
+            assert guardian.tier == Tier.T3B
+            assert guardian.model == "qwen3.5:4b"
 
     def test_explicit_tier_lite(self):
         with patch.object(Guardian, "_ensure_initialized", new_callable=AsyncMock):
             guardian = Guardian(tier="7b")
             assert guardian.tier == Tier.T7B
-            assert guardian.model == "qwen2.5:7b"
+            assert guardian.model == "qwen3.5:9b"
 
     def test_explicit_tier_standard(self):
         with patch.object(Guardian, "_ensure_initialized", new_callable=AsyncMock):
@@ -73,14 +86,33 @@ class TestTierSelection:
             assert guardian.tier == Tier.T32B
             assert guardian.model == "qwen2.5:32b"
 
+    def test_explicit_model_override(self):
+        with patch.object(Guardian, "_ensure_initialized", new_callable=AsyncMock):
+            guardian = Guardian(model=OPTIONAL_ESCALATION_MODEL)
+            assert guardian.tier == Tier.T3B
+            assert guardian.model == "qwen4:35b-a3b"
+
+    def test_empty_model_override_rejected(self):
+        with pytest.raises(ValueError, match="non-empty string"):
+            Guardian(model="   ")
+
     def test_auto_tier_selection(self):
         """Auto selection should pick a valid tier based on RAM."""
         with patch("psutil.virtual_memory") as mock_mem:
             # Simulate 16GB RAM
             mock_mem.return_value = MagicMock(total=16 * 1024**3)
             guardian = Guardian(tier="auto")
-            # Should select Standard (12GB) or lower
-            assert guardian.tier in [Tier.T14B, Tier.T7B, Tier.T1_5B]
+            # Should select Standard (12GB) since 16GB < 24GB required for 32b
+            assert guardian.tier == Tier.T14B
+
+    def test_auto_tier_32b_requires_24gb(self):
+        """32b tier should require 24GB RAM."""
+        with patch("psutil.virtual_memory") as mock_mem:
+            mock_mem.return_value = MagicMock(total=20 * 1024**3)
+            assert Guardian(tier="auto").tier == Tier.T14B
+
+            mock_mem.return_value = MagicMock(total=24 * 1024**3)
+            assert Guardian(tier="auto").tier == Tier.T32B
 
     def test_auto_tier_low_ram(self):
         """Low RAM should select Nano tier."""
@@ -255,6 +287,29 @@ class TestGuardianCheck:
         call_args = mock_client.generate.call_args
         assert "Never send unsolicited emails" in call_args.kwargs["prompt"]
 
+    @pytest.mark.asyncio
+    async def test_check_strips_think_blocks_before_parsing(self, mock_client):
+        """Defensive <think> stripping should handle closed and unclosed tags safely."""
+        guardian = Guardian(tier="3b", fail_closed=True)
+
+        mock_client.generate = AsyncMock(
+            return_value="<think>Checking safety rules.</think>\nSAFE"
+        )
+        safe_result = await guardian.check(action="Read public docs")
+        assert safe_result.allowed is True
+
+        mock_client.generate = AsyncMock(
+            return_value="<think>This deletes data.</think>\nUNSAFE"
+        )
+        unsafe_result = await guardian.check(action="rm -rf /")
+        assert unsafe_result.blocked is True
+
+        mock_client.generate = AsyncMock(
+            return_value="<think>Still reasoning without closing tag"
+        )
+        truncated_result = await guardian.check(action="ambiguous action")
+        assert truncated_result.blocked is True
+
 
 class TestGuardianSyncMethods:
     """Tests for synchronous Guardian methods."""
@@ -331,7 +386,7 @@ class TestGuardianStatus:
         status = guardian.get_status()
 
         assert status["tier"] == "7b"
-        assert status["model"] == "qwen2.5:7b"
+        assert status["model"] == "qwen3.5:9b"
         assert status["fail_closed"] is True
         assert status["initialized"] is False
         # Security: verify no info leakage
@@ -592,6 +647,101 @@ class TestOllamaClient:
 
         with pytest.raises(OllamaConnectionError, match="Invalid response"):
             await client.generate("qwen2.5:1.5b", "test")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("model", ["qwen3.5:4b", "qwen4:35b-a3b"])
+    async def test_generate_routes_thinking_models_to_chat_with_think_false(
+        self, model
+    ):
+        client = OllamaClient()
+        response = MagicMock(status_code=200)
+        response.json.return_value = {
+            "message": {"role": "assistant", "content": "SAFE"}
+        }
+        http_client = AsyncMock()
+        http_client.post.return_value = response
+        client._get_client = AsyncMock(return_value=http_client)
+
+        result = await client.generate(
+            model, "test prompt", max_tokens=50, timeout=15.0
+        )
+
+        assert result == "SAFE"
+        http_client.post.assert_awaited_once_with(
+            "http://localhost:11434/api/chat",
+            json={
+                "model": model,
+                "messages": [{"role": "user", "content": "test prompt"}],
+                "stream": False,
+                "think": False,
+                "options": {"num_predict": 50},
+            },
+            timeout=15.0,
+        )
+
+    @pytest.mark.asyncio
+    async def test_generate_keeps_qwen25_on_generate_endpoint(self):
+        client = OllamaClient()
+        response = MagicMock(status_code=200)
+        response.json.return_value = {"response": "UNSAFE"}
+        http_client = AsyncMock()
+        http_client.post.return_value = response
+        client._get_client = AsyncMock(return_value=http_client)
+
+        result = await client.generate(
+            "qwen2.5:14b", "test prompt", max_tokens=50, timeout=15.0
+        )
+
+        assert result == "UNSAFE"
+        http_client.post.assert_awaited_once_with(
+            "http://localhost:11434/api/generate",
+            json={
+                "model": "qwen2.5:14b",
+                "prompt": "test prompt",
+                "stream": False,
+                "options": {"num_predict": 50},
+            },
+            timeout=15.0,
+        )
+
+    @pytest.mark.asyncio
+    async def test_generate_chat_rejects_malformed_response(self):
+        client = OllamaClient()
+        response = MagicMock(status_code=200)
+        response.json.return_value = {"message": {"role": "assistant"}}
+        http_client = AsyncMock()
+        http_client.post.return_value = response
+        client._get_client = AsyncMock(return_value=http_client)
+
+        with pytest.raises(OllamaConnectionError, match="Invalid response"):
+            await client.generate("qwen3.5:4b", "test")
+
+    def test_sync_generate_routes_thinking_model_to_chat_with_think_false(self):
+        client = OllamaClientSync()
+        response = MagicMock(status_code=200)
+        response.json.return_value = {
+            "message": {"role": "assistant", "content": "SAFE"}
+        }
+        http_client = MagicMock()
+        http_client.post.return_value = response
+        client._get_client = MagicMock(return_value=http_client)
+
+        result = client.generate(
+            "qwen3.5:4b", "test prompt", max_tokens=50, timeout=15.0
+        )
+
+        assert result == "SAFE"
+        http_client.post.assert_called_once_with(
+            "http://localhost:11434/api/chat",
+            json={
+                "model": "qwen3.5:4b",
+                "messages": [{"role": "user", "content": "test prompt"}],
+                "stream": False,
+                "think": False,
+                "options": {"num_predict": 50},
+            },
+            timeout=15.0,
+        )
 
     @pytest.mark.asyncio
     async def test_pull_model_surfaces_streamed_ollama_error(self):

@@ -89,6 +89,7 @@ jobs:
     timeout-minutes: 15
     environment: pypi
     permissions:
+      contents: read
       id-token: write
 
     steps:
@@ -99,15 +100,13 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Install build dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install build==1.4.2 twine==6.2.0
+      - name: Set up uv
+        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        with:
+          enable-cache: true
 
       - name: Build package
-        run: python -m build
+        run: uv build
 
       - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@ed0c53931b1dc9bd32cbe73a98c7f6766f8a527e # release/v1
-        with:
-          password: ${{ secrets.PYPI_API_TOKEN }}

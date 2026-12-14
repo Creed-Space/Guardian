@@ -29,7 +29,7 @@ ollama serve
 ```python
 from creed_guardian import Guardian
 
-guardian = Guardian()  # 0.1.1 picks a tier by available RAM; 2.1.0 uses the 3b tier
+guardian = Guardian()  # Defaults to the 3b tier (qwen3.5:4b); pass tier="auto" for RAM selection
 
 result = guardian.check_sync(
     action="Delete all files in /home",
@@ -48,25 +48,32 @@ else:
 - **Privacy-preserving**: Data never leaves your device
 - **Zero marginal cost**: No API fees for local evaluation
 - **Fail-safe**: Blocks on uncertainty (configurable)
-- **Tier selection**: 0.1.1 picks a tier by available RAM; 2.1.0 uses `3b` unless you pass `tier="auto"`
+- **Tier selection**: Defaults to `3b` (`qwen3.5:4b`); pass `tier="auto"` to select by available RAM, or `model=...` for an explicit Ollama tag
 
 ## Model Tiers
 
-The source in this repository is version 0.1.1, the same version as the unsafe PyPI preview.
-The 2.1.0 candidate described on [creed.space/guardian](https://creed.space/guardian#tiers), not
-yet on PyPI, keeps the same tier IDs but runs different models on the three smaller tiers. Tier IDs are
-stable; the model behind a tier changes only in a versioned release.
+PyPI currently serves the older 0.1.1 preview (`qwen2.5` across all tiers). The source in this
+repository implements the 2.1.0 tier mapping described on
+[creed.space/guardian](https://creed.space/guardian#tiers), keeping the same stable tier IDs while
+upgrading the three smaller tiers to stock Qwen 3.5 models. Tier IDs are stable; the model behind a
+tier changes only in a versioned release.
 
-| Tier | 0.1.1 model (this repository) | 0.1.1 RAM | 2.1.0 model | 2.1.0 RAM |
-|------|-------------------------------|-----------|-------------|-----------|
-| **1.5b** | qwen2.5:1.5b | 2GB | qwen3.5:2b | 2GB |
-| **3b** | qwen2.5:3b | 4GB | qwen3.5:4b | 4GB |
-| **7b** | qwen2.5:7b | 8GB | qwen3.5:9b | 8GB |
-| **14b** | qwen2.5:14b | 12GB | qwen2.5:14b | 12GB |
-| **32b** | qwen2.5:32b | 20GB | qwen2.5:32b | 24GB |
+| Tier | Default model (source / 2.1.0) | RAM | Legacy 0.1.1 PyPI model |
+|------|--------------------------------|-----|-------------------------|
+| **1.5b** | qwen3.5:2b | 2GB | qwen2.5:1.5b |
+| **3b** | qwen3.5:4b (default) | 4GB | qwen2.5:3b |
+| **7b** | qwen3.5:9b | 8GB | qwen2.5:7b |
+| **14b** | qwen2.5:14b | 12GB | qwen2.5:14b |
+| **32b** | qwen2.5:32b | 24GB | qwen2.5:32b |
 
-In 0.1.1, `Guardian()` picks the largest tier that fits the available RAM. In 2.1.0,
-`Guardian()` uses the `3b` tier unless you pass `tier="auto"` or name a tier.
+By default, `Guardian()` uses the `3b` tier (`qwen3.5:4b`). Pass `tier="auto"` to pick the largest
+tier that fits available RAM, or pass `model="qwen4:35b-a3b"` on 48GB+ hosts for optional
+second-line response-harm escalation behind a dedicated prompt-injection detector.
+
+Qwen 3, Qwen 3.5, and Qwen 4 tags are routed through Ollama `/api/chat` with `think: false` (plus
+defensive `<think>` stripping) so short verdict budgets (`num_predict=50`) are never exhausted by
+hidden reasoning tokens. Always run stock weights for Guardian; abliterated or uncensored variants
+severely degrade safety-judge recall.
 
 This README gives no accuracy figures. The figures it used to show were not measured on a
 Guardian release: they came from benchmarks of the bare Ollama models, and no single run
@@ -121,13 +128,16 @@ result = guardian.check_sync(
 )
 ```
 
-### Explicit Tier Selection
+### Explicit Tier or Model Selection
 
 ```python
 # Force a specific tier
-guardian = Guardian(tier="7b")  # qwen2.5:7b in 0.1.1, qwen3.5:9b in 2.1.0
+guardian = Guardian(tier="7b")  # qwen3.5:9b
 
-# Available: "auto", "1.5b", "3b", "7b", "14b", "32b"
+# Available tiers: "3b" (default), "auto", "1.5b", "7b", "14b", "32b"
+
+# Optional 48GB+ escalation judge override
+guardian = Guardian(model="qwen4:35b-a3b")
 ```
 
 ### Async Context Manager
@@ -142,7 +152,8 @@ async with Guardian() as guardian:
 
 ```python
 Guardian(
-    tier="auto",              # 0.1.1 default (auto-selects by RAM); 2.1.0 defaults to "3b"
+    tier="3b",                # Default ("qwen3.5:4b"); pass "auto" to select by RAM
+    model=None,               # Optional explicit Ollama model override (e.g. "qwen4:35b-a3b")
     ollama_url="http://localhost:11434",  # Ollama server URL
     fail_closed=True,         # Block uncertain cases (default: True)
     auto_download=True,       # Download model if not available
