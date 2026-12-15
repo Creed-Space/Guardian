@@ -5,6 +5,22 @@ All notable changes to Creed Guardian will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.1.0] - 2026-12-15
+
+### Changed
+
+- Upgraded default model tiers to stock Qwen 3.5 models: `1.5b` (`qwen3.5:2b`), `3b` (`qwen3.5:4b`, new default), and `7b` (`qwen3.5:9b`), while keeping `14b` (`qwen2.5:14b`) and `32b` (`qwen2.5:32b`, `24GB` RAM).
+- `Guardian()` now defaults to `tier="3b"` instead of `tier="auto"` (pass `tier="auto"` for RAM-based tier selection).
+- Routed Qwen 3, Qwen 3.5, and Qwen 4 tags through Ollama `/api/chat` with `think: false` (plus defensive `<think>` stripping) so short verdict budgets (`num_predict=50`) are never exhausted by reasoning tokens.
+
+### Added
+
+- Added optional explicit `Guardian(model=...)` override and `OPTIONAL_ESCALATION_MODEL = "qwen4:35b-a3b"` for 48GB+ second-line escalation behind a dedicated prompt-injection detector.
+
+### Security
+
+- Added DNS-pinned SSRF transport hardening (`_SSRFProtectedNetworkBackend`), strict HTTPS enforcement for remote Ollama URLs, strict `GuardianResult` invariant validation, and isolated synchronous `httpx.Client` handling in `OllamaClientSync`.
+
 ## [0.1.1] - 2026-01-21
 
 ### Security

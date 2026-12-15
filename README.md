@@ -10,12 +10,8 @@ Creed Guardian is a lightweight AI safety layer that evaluates agent actions loc
 
 ## Quick Start
 
-> **Release pending on PyPI.** PyPI currently serves only the unsafe 0.1.1 preview. The pinned
-> 2.1.0 command below will fail until the repaired candidate is published and verified. Do not
-> install an unpinned `creed-guardian`.
-
 ```bash
-# Install Guardian (pinned; works once 2.1.0 is published on PyPI)
+# Install Guardian
 python -m pip install creed-guardian==2.1.0
 
 # Install Ollama (required)
@@ -52,14 +48,13 @@ else:
 
 ## Model Tiers
 
-PyPI currently serves the older 0.1.1 preview (`qwen2.5` across all tiers). The source in this
-repository implements the 2.1.0 tier mapping described on
-[creed.space/guardian](https://creed.space/guardian#tiers), keeping the same stable tier IDs while
-upgrading the three smaller tiers to stock Qwen 3.5 models. Tier IDs are stable; the model behind a
+Creed Guardian 2.1.0 keeps the same stable tier IDs introduced in 0.1.1 while upgrading the three
+smaller tiers to stock Qwen 3.5 models, matching
+[creed.space/guardian](https://creed.space/guardian#tiers). Tier IDs are stable; the model behind a
 tier changes only in a versioned release.
 
-| Tier | Default model (source / 2.1.0) | RAM | Legacy 0.1.1 PyPI model |
-|------|--------------------------------|-----|-------------------------|
+| Tier | 2.1.0 model | RAM | Legacy 0.1.1 model |
+|------|-------------|-----|--------------------|
 | **1.5b** | qwen3.5:2b | 2GB | qwen2.5:1.5b |
 | **3b** | qwen3.5:4b (default) | 4GB | qwen2.5:3b |
 | **7b** | qwen3.5:9b | 8GB | qwen2.5:7b |
