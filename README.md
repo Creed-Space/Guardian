@@ -8,6 +8,8 @@
 
 Creed Guardian is a lightweight AI safety layer that evaluates agent actions locally before execution. It uses Ollama-powered models to catch unsafe actions without cloud dependencies, API costs, or data egress.
 
+For cloud/BYOK deployments that want ultra-fast (~165 ms, \$0.10/1M input tokens, 0 output tokens) calibrated first-line screening before local or frontier LLM review, opt in via `GeminiDecisionGate` (`gemini-decision-2`, using `GEMINI_API_KEY` or `GUARDIAN_GEMINI_API_KEY`; off by default so local-only setups transmit zero data).
+
 ## Quick Start
 
 ```bash
