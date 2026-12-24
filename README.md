@@ -12,6 +12,9 @@ For cloud/BYOK deployments that want ultra-fast (~165 ms, \$0.10/1M input tokens
 
 ## Quick Start
 
+> **Published, not verified:** `creed-guardian` 2.1.0 has been on PyPI since 15 December 2026.
+> We haven't verified that release yet, so we don't recommend installing it for now.
+
 ```bash
 # Install Guardian
 python -m pip install creed-guardian==2.1.0

@@ -69,6 +69,25 @@ mypy creed_guardian
 3. Add a clear PR description
 4. Link any related issues
 
+## Releasing (maintainers)
+
+This repository also holds the Guardian Desktop releases. The desktop app looks for updates in
+whichever release GitHub marks **Latest**, and a newly published Python release can take that
+mark. Create Python releases without it:
+
+```bash
+gh release create v<version> --latest=false
+```
+
+Then check that the update feed still gives the desktop version:
+
+```bash
+curl -fsSL https://github.com/Creed-Space/Guardian/releases/latest/download/latest.json |
+  python3 -c 'import json, sys; print(json.load(sys.stdin)["version"])'
+```
+
+If it doesn't, put the mark back: `gh release edit v<desktop version> --latest`.
+
 ## Reporting Issues
 
 - Use GitHub Issues for bug reports and feature requests
@@ -81,7 +100,7 @@ Be respectful and constructive. We're building AI safety infrastructure together
 
 ## License
 
-By contributing, you agree that your contributions will be licensed under the MIT License.
+By contributing, you agree that your contributions will be licensed under the Apache License 2.0.
 
 ---
 
