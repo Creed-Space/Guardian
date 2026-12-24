@@ -1,6 +1,6 @@
 # Creed Guardian
 
-**Local AI safety for any device. Free forever.**
+**Apache 2.0 local safety for supported devices.**
 
 [![PyPI version](https://badge.fury.io/py/creed-guardian.svg)](https://badge.fury.io/py/creed-guardian)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
@@ -11,6 +11,9 @@ Creed Guardian is a lightweight AI safety layer that evaluates agent actions loc
 For cloud/BYOK deployments that want ultra-fast (~165 ms, \$0.10/1M input tokens, 0 output tokens) calibrated first-line screening before local or frontier LLM review, opt in via `GeminiDecisionGate` (`gemini-decision-2`, using `GEMINI_API_KEY` or `GUARDIAN_GEMINI_API_KEY`; off by default so local-only setups transmit zero data).
 
 ## Quick Start
+
+> **Published, not verified:** `creed-guardian` 2.1.0 has been on PyPI since 15 December 2026.
+> We haven't verified that release yet, so we don't recommend installing it for now.
 
 ```bash
 # Install Guardian
@@ -182,7 +185,7 @@ class GuardianResult:
 
 ## Need More?
 
-**Creed Guardian is free forever** for local evaluation.
+**Creed Guardian is free and open source under Apache 2.0** for local evaluation.
 
 For cloud features (escalation, fleet management, custom constitutions), check out [Creed Space](https://creed.space/guardian):
 
